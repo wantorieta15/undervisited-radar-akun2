@@ -9,38 +9,43 @@ Entry by **wantorieta15** for the $500 Make Fun bounty
 
 ## What it does
 
-`main.py` (pure Python stdlib) reads one JSON snapshot of Roblox game
-records from `/input/<id>.in` and writes a ranked shortlist of at most
-10 game ids to `/output/<id>.out`: the games under 25,000 total visits
-most likely to pass 100,000 visits within the following 30 days.
+`main.py` uses only the Python standard library. It reads one JSON
+snapshot of Roblox game records from `/input/<id>.in` and writes a
+ranked shortlist of at most 10 game ids to `/output/<id>.out`: the
+games under 25,000 total visits most likely to pass 100,000 visits
+within the following 30 days.
 
-## Method
+## How it ranks
 
-1. **Week kind first.** The median log-slope of the established games
-   (visits ≥ 25,000) separates viral weeks (drift ≥ +0.015) from normal
-   (~0), quiet (~−0.01) and no-breakout weeks (≤ −0.022). The week kind
-   sets the inclusion threshold: a no-breakout week needs overwhelming
-   evidence for any pick, a viral week takes a full list of 10.
-2. **Spike-proofing.** Each game's daily visits are winsorized at 3×
-   the median of its nonzero days, so one viral spike day cannot carry
-   the score — spikes fade within days.
-3. **Sustained growth.** A log-linear fit over the nonzero days gives
-   the daily growth rate and fitted level. Growth is damped by staying
-   power (favourites share and session length), which separates steady
-   growers from hollow growth that stops.
-4. **New launches.** Games with 4 or fewer nonzero days get a modest
-   assumed growth (0.06/day, quality-adjusted) instead of their launch
-   ramp slope, and their mean observed level.
-5. **Projection.** The 30-day future is projected with that growth and
-   scored as log(projected future / visits still needed for 100,000).
-   Only games above the week threshold are listed.
+1. **Read the week first.** The median daily log-slope of the
+   established games (visits ≥ 25,000) tells us what kind of week
+   this is: viral (drift ≥ +0.015), normal (~0), quiet (~−0.01) or
+   no-breakout (≤ −0.022). The week kind sets the inclusion bar — a
+   no-breakout week demands overwhelming evidence for any pick,
+   while a viral week accepts a full list of 10.
+2. **Tame one-day spikes.** Each game's daily visits are capped at
+   3× the median of its nonzero days, so a single viral day cannot
+   carry the score — spikes burn out within days.
+3. **Fit sustained growth.** A log-linear least-squares fit over the
+   nonzero days gives the daily growth rate and the fitted level at
+   the snapshot. The rate is damped by staying power — the share of
+   visits that became favourites plus the average session length —
+   which separates steady growers from hollow growth that stalls.
+4. **Fresh launches get their own rule.** Games with 4 or fewer
+   nonzero days have no slope worth fitting, so they get a modest
+   assumed daily growth (0.06, adjusted for staying power) and their
+   mean observed level instead.
+5. **Project, then score.** The 30-day future is the closed-form sum
+   of the geometric daily series. A game's score is
+   log(projected visits / visits still needed for 100,000); only
+   games above the week's threshold make the list.
 
 ## Local results (public practice snapshots)
 
-Scored with the kit's own checker on all 13 dev cases: **100/100
+Checked with the kit's own checker on all 13 dev cases: **100/100
 points, 13/13 passed** (12 practice snapshots at bar 0.4 plus the
-worked example), mean DCG 0.737; the three no-breakout weeks correctly
-return an empty list.
+worked example), mean DCG 0.737; the three no-breakout weeks
+correctly return an empty list.
 
 ## Run
 

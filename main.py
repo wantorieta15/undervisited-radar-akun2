@@ -128,44 +128,70 @@ def _future_total(level, growth):
     return level * rate * (rate ** FORECAST_DAYS - 1.0) / growth
 
 
+def _winsorize(series):
+    """Cap each day at SPIKE_CAP times the median nonzero day.
+
+    Returns the pair (nonzero days, capped full series) so callers can
+    tell a fresh launch from a series with a slope worth fitting.
+    """
+    active = [v for v in series if v > 0]
+    if not active:
+        return [], []
+    ordered = sorted(active)
+    typical = ordered[len(ordered) // 2]
+    return active, [min(v, SPIKE_CAP * typical) for v in series]
+
+
+def _growth_and_level(series, quality):
+    """(fitted level, daily growth) for one game's visit series.
+
+    Fresh launches (four or fewer nonzero days) get a modest assumed
+    growth and their mean observed level; longer series get a
+    log-linear fit whose slope is damped by staying power.
+    """
+    active, capped = _winsorize(series)
+    if len(active) <= LAUNCH_DAYS:
+        growth = LAUNCH_GROWTH * _bound(0.8 + 0.4 * quality, 0.3, 1.3)
+        return sum(active) / len(active), growth
+    slope, fitted = _log_fit(capped)
+    keep = _bound(PERSIST_FLOOR + PERSIST_QUALITY * quality, 0.05, 1.0)
+    return math.exp(fitted), _bound(slope, -0.02, MAX_SLOPE) * keep
+
+
 def _score_game(game):
     """log(projected visits in 30 days / visits still needed for 100k)."""
     series = game.get("daily_visits") or []
-    active = [v for v in series if v > 0]
-    if not active:
+    if not [v for v in series if v > 0]:
         return None
     still_needed = 100000 - (game.get("visits") or 0)
     if still_needed <= 0:
         return None
-    ordered = sorted(active)
-    typical = ordered[len(ordered) // 2]
-    capped = [min(v, SPIKE_CAP * typical) for v in series]
-    quality = _quality(game)
-    if len(active) <= LAUNCH_DAYS:
-        growth = LAUNCH_GROWTH * _bound(0.8 + 0.4 * quality, 0.3, 1.3)
-        level = sum(active) / len(active)
-    else:
-        slope, fitted = _log_fit(capped)
-        level = math.exp(fitted)
-        keep = _bound(PERSIST_FLOOR + PERSIST_QUALITY * quality, 0.05, 1.0)
-        growth = _bound(slope, -0.02, MAX_SLOPE) * keep
+    level, growth = _growth_and_level(series, _quality(game))
     projected = _future_total(level, growth)
     return math.log(max(1.0, projected) / still_needed)
+
+
+def _ranked_entries(games, cutoff):
+    """(score, id) pairs for eligible games clearing the week's bar.
+
+    Sorted best first, ties broken by game id so the order is stable.
+    """
+    scored = []
+    for game in games:
+        if (game.get("visits") or 0) >= 25000:
+            continue
+        score = _score_game(game)
+        if score is not None and score > cutoff:
+            scored.append((score, str(game.get("id"))))
+    scored.sort(key=lambda entry: (-entry[0], entry[1]))
+    return scored
 
 
 def pick(snapshot):
     """Rank the eligible games of one snapshot, best first, at most 10."""
     games = snapshot.get("games") or []
     cutoff = CUTOFF[_week_type(games)]
-    ranked = []
-    for game in games:
-        if (game.get("visits") or 0) >= 25000:
-            continue
-        score = _score_game(game)
-        if score is not None and score > cutoff:
-            ranked.append((score, str(game.get("id"))))
-    ranked.sort(key=lambda entry: (-entry[0], entry[1]))
-    return [gid for _, gid in ranked[:10]]
+    return [gid for _, gid in _ranked_entries(games, cutoff)[:10]]
 
 
 def _save(path, ranked):
