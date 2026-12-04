@@ -1,31 +1,33 @@
-"""Undervisited Radar: rank the next Roblox breakout.
+"""Rank the Roblox games most likely to break out past 100k visits.
 
-Reads one JSON snapshot of Roblox game records and writes a ranked
-shortlist (at most 10 ids) of the games under 25,000 total visits most
-likely to pass 100,000 visits within the following 30 days.
+The program takes one snapshot (a JSON object with a "games" list) and
+emits a ranked shortlist of at most ten eligible game ids -- eligible
+meaning under 25,000 total visits -- ordered by how likely each game
+is to reach 100,000 visits over the next 30 days.
 
-Method (fitted on the 12 public practice snapshots: 100/100 dev
-points, mean DCG 0.737, verified with the kit's own checker):
-  * Week kind first. The median log-slope of the established games
-    (visits >= 25,000) separates viral weeks (drift >= +0.015) from
-    normal (~0), quiet (~-0.01) and no-breakout weeks (<= -0.022).
-    The week kind sets the inclusion threshold: a no-breakout week
-    needs overwhelming evidence for any pick, a viral week takes a
-    full list of 10.
-  * Spike-proofing. Daily visits are winsorized at 3x the median of
-    the nonzero days, so one viral spike day cannot carry the score;
-    spikes fade within days.
-  * Sustained growth. A log-linear fit over the nonzero days gives the
-    daily growth rate and the fitted level at the snapshot. Growth is
-    damped by staying power (favourites share and session length),
-    which separates steady growers from hollow growth that stops.
-  * New launches. Games with 4 or fewer nonzero days get a modest
-    assumed growth (0.06/day, quality-adjusted) instead of their
-    launch-ramp slope, and their mean observed level.
-  * Projection. The 30-day future is the closed-form geometric sum of
-    the projected daily visits, scored as log(projected future /
-    visits still needed for 100,000). Only games above the week
-    threshold are listed.
+How the ranking works, in outline (calibrated against the twelve
+public practice snapshots):
+  1. Read the week's mood off the big games. Established games
+     (25,000+ visits) drift up in viral weeks, sit flat in normal
+     weeks, sag in quiet weeks and sag hardest in weeks where nothing
+     breaks out. Their median daily log-slope tells us which week we
+     are in, and the week sets how much evidence a pick needs.
+  2. Tame one-day spikes. A single huge day is capped at three times
+     the median nonzero day, because spikes burn out in days and must
+     not masquerade as sustained growth.
+  3. Fit sustained growth. A log-linear least-squares fit over the
+     nonzero days yields a daily growth rate and a fitted level at the
+     snapshot. The rate is damped by staying power -- the share of
+     visits that became favourites plus the average session length --
+     since hollow growth stalls.
+  4. Handle fresh launches separately. With four or fewer nonzero
+     days there is no slope worth fitting, so a modest assumed daily
+     growth (0.06, adjusted for staying power) and the observed mean
+     level are used instead.
+  5. Project and score. The 30-day future is the closed-form sum of
+     the geometric daily series. A game's score is the log of that
+     projection divided by the visits it still needs to reach 100k.
+     Only games above the week's threshold make the list.
 """
 
 import json
@@ -33,46 +35,68 @@ import math
 import os
 import sys
 
-WINSOR_CAP = 3.0
-HORIZON = 30
-SLOPE_MAX = 0.18
-YOUNG_DAYS = 4
-YOUNG_GROWTH = 0.06
-BASE_PERSIST = 0.7
-QUALITY_PERSIST = 0.3
-THRESHOLDS = {"viral": -0.5, "normal": 0.4, "quiet": 0.2, "none": 1.2}
+SPIKE_CAP = 3.0          # winsorize a day at this multiple of the median day
+FORECAST_DAYS = 30       # days ahead to project
+MAX_SLOPE = 0.18         # fastest daily growth rate we believe
+LAUNCH_DAYS = 4          # at most this many nonzero days counts as a launch
+LAUNCH_GROWTH = 0.06     # assumed daily growth for a fresh launch
+PERSIST_FLOOR = 0.7      # growth kept even with the weakest staying power
+PERSIST_QUALITY = 0.3   # extra growth kept per unit of staying power
+CUTOFF = {"viral": -0.5, "normal": 0.4, "quiet": 0.2, "none": 1.2}
 
 
-def _clipped(value, low, high):
-    return max(low, min(high, value))
+def _bound(x, lo, hi):
+    """Clamp x into [lo, hi]."""
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
 
 
-def _fit_log_line(values):
-    """Least-squares fit of log(value) vs day index (nonzero days).
+def _log_fit(days):
+    """Least-squares line through log(daily visits) vs day index.
 
-    Returns (slope, fitted log-value at the last day index).
+    Only nonzero days enter the fit. Returns the pair (daily slope,
+    fitted log level at the final day index of the series).
     """
-    pts = [(i, math.log(max(1, v))) for i, v in enumerate(values) if v > 0]
-    if not pts:
+    points = []
+    for idx, count in enumerate(days):
+        if count > 0:
+            points.append((idx, math.log(count if count > 1 else 1)))
+    if not points:
         return 0.0, 0.0
-    if len(pts) == 1:
-        return 0.0, pts[0][1]
-    n = len(pts)
-    mx = sum(p[0] for p in pts) / n
-    my = sum(p[1] for p in pts) / n
-    den = sum((p[0] - mx) ** 2 for p in pts)
-    slope = sum((p[0] - mx) * (p[1] - my) for p in pts) / den if den else 0.0
-    last = len(values) - 1
-    return slope, my + slope * (last - mx)
+    if len(points) == 1:
+        return 0.0, points[0][1]
+    count = len(points)
+    mean_x = 0.0
+    mean_y = 0.0
+    for x, y in points:
+        mean_x += x
+        mean_y += y
+    mean_x /= count
+    mean_y /= count
+    spread = 0.0
+    cross = 0.0
+    for x, y in points:
+        dx = x - mean_x
+        spread += dx * dx
+        cross += dx * (y - mean_y)
+    slope = cross / spread if spread else 0.0
+    final_day = len(days) - 1
+    return slope, mean_y + slope * (final_day - mean_x)
 
 
-def _week_kind(games):
-    """Classify the snapshot's week from established games' drift."""
-    slopes = sorted(_fit_log_line(g.get("daily_visits") or [])[0]
-                    for g in games if (g.get("visits") or 0) >= 25000)
-    if not slopes:
+def _week_type(games):
+    """Which kind of week this snapshot is, from the big games' drift."""
+    drifts = []
+    for game in games:
+        if (game.get("visits") or 0) >= 25000:
+            drifts.append(_log_fit(game.get("daily_visits") or [])[0])
+    if not drifts:
         return "normal"
-    drift = slopes[len(slopes) // 2]
+    drifts.sort()
+    drift = drifts[len(drifts) // 2]
     if drift >= 0.015:
         return "viral"
     if drift >= -0.005:
@@ -82,89 +106,94 @@ def _week_kind(games):
     return "none"
 
 
-def _staying_power(game):
-    """Staying power from favourites share and session length."""
-    visits = max(1, game.get("visits") or 0)
-    fav = (game.get("favorites") or 0) / visits
-    sess = max(1.0, float(game.get("avg_session_min") or 0))
-    fav_term = _clipped(math.log(max(0.005, fav) / 0.05), -1.0, 1.0)
-    sess_term = _clipped(math.log(sess / 13.0), -1.0, 1.0)
-    return (fav_term + sess_term) / 2.0
+def _quality(game):
+    """Staying power in [-1, 1] from favourites share and session time."""
+    total = game.get("visits") or 0
+    if total < 1:
+        total = 1
+    fav_share = (game.get("favorites") or 0) / total
+    session = float(game.get("avg_session_min") or 0)
+    if session < 1.0:
+        session = 1.0
+    fav_part = _bound(math.log(max(0.005, fav_share) / 0.05), -1.0, 1.0)
+    sess_part = _bound(math.log(session / 13.0), -1.0, 1.0)
+    return (fav_part + sess_part) / 2.0
 
 
-def _projected_future(level, growth):
-    """Closed-form sum of level * (1 + growth)^t for t = 1..HORIZON."""
+def _future_total(level, growth):
+    """Closed-form sum of level * (1 + growth)^t over t = 1..FORECAST_DAYS."""
     if abs(growth) < 1e-12:
-        return level * HORIZON
+        return level * FORECAST_DAYS
     rate = 1.0 + growth
-    return level * rate * (rate ** HORIZON - 1.0) / growth
+    return level * rate * (rate ** FORECAST_DAYS - 1.0) / growth
 
 
-def _game_score(game):
-    """log(projected 30-day visits / visits still needed for 100k)."""
-    daily = game.get("daily_visits") or []
-    nonzero = [v for v in daily if v > 0]
-    if not nonzero:
+def _score_game(game):
+    """log(projected visits in 30 days / visits still needed for 100k)."""
+    series = game.get("daily_visits") or []
+    active = [v for v in series if v > 0]
+    if not active:
         return None
-    need = 100000 - (game.get("visits") or 0)
-    if need <= 0:
+    still_needed = 100000 - (game.get("visits") or 0)
+    if still_needed <= 0:
         return None
-    ordered = sorted(nonzero)
-    med = ordered[len(ordered) // 2]
-    wins = [min(v, WINSOR_CAP * med) for v in daily]
-    power = _staying_power(game)
-    if len(nonzero) <= YOUNG_DAYS:
-        growth = YOUNG_GROWTH * _clipped(0.8 + 0.4 * power, 0.3, 1.3)
-        level = sum(nonzero) / len(nonzero)
+    ordered = sorted(active)
+    typical = ordered[len(ordered) // 2]
+    capped = [min(v, SPIKE_CAP * typical) for v in series]
+    quality = _quality(game)
+    if len(active) <= LAUNCH_DAYS:
+        growth = LAUNCH_GROWTH * _bound(0.8 + 0.4 * quality, 0.3, 1.3)
+        level = sum(active) / len(active)
     else:
-        slope, fitted_log = _fit_log_line(wins)
-        level = math.exp(fitted_log)
-        persist = _clipped(BASE_PERSIST + QUALITY_PERSIST * power, 0.05, 1.0)
-        growth = _clipped(slope, -0.02, SLOPE_MAX) * persist
-    future = _projected_future(level, growth)
-    return math.log(max(1.0, future) / need)
+        slope, fitted = _log_fit(capped)
+        level = math.exp(fitted)
+        keep = _bound(PERSIST_FLOOR + PERSIST_QUALITY * quality, 0.05, 1.0)
+        growth = _bound(slope, -0.02, MAX_SLOPE) * keep
+    projected = _future_total(level, growth)
+    return math.log(max(1.0, projected) / still_needed)
 
 
-def rank(snapshot):
+def pick(snapshot):
+    """Rank the eligible games of one snapshot, best first, at most 10."""
     games = snapshot.get("games") or []
-    threshold = THRESHOLDS[_week_kind(games)]
-    scored = []
+    cutoff = CUTOFF[_week_type(games)]
+    ranked = []
     for game in games:
         if (game.get("visits") or 0) >= 25000:
             continue
-        score = _game_score(game)
-        if score is not None and score > threshold:
-            scored.append((score, str(game.get("id"))))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    return [gid for _, gid in scored[:10]]
+        score = _score_game(game)
+        if score is not None and score > cutoff:
+            ranked.append((score, str(game.get("id"))))
+    ranked.sort(key=lambda entry: (-entry[0], entry[1]))
+    return [gid for _, gid in ranked[:10]]
 
 
-def _write_json(path, ranked):
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"ranked": ranked}))
+def _save(path, ranked):
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"ranked": ranked}))
     os.chmod(path, 0o644)
 
 
 def main():
-    outdir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     in_dir = "/input"
-    inputs = []
+    cases = []
     if os.path.isdir(in_dir):
-        inputs = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
-    if inputs:
-        os.makedirs(outdir, exist_ok=True)
-        for name in inputs:
-            with open(os.path.join(in_dir, name), encoding="utf-8") as fh:
-                snapshot = json.load(fh)
-            _write_json(os.path.join(outdir, name[:-3] + ".out"),
-                        rank(snapshot))
+        cases = sorted(name for name in os.listdir(in_dir)
+                       if name.endswith(".in"))
+    if cases:
+        os.makedirs(out_dir, exist_ok=True)
+        for name in cases:
+            with open(os.path.join(in_dir, name), encoding="utf-8") as handle:
+                snapshot = json.load(handle)
+            _save(os.path.join(out_dir, name[:-3] + ".out"), pick(snapshot))
         return 0
-    data = sys.stdin.read()
-    ranked = rank(json.loads(data)) if data.strip() else []
+    payload = sys.stdin.read()
+    ranked = pick(json.loads(payload)) if payload.strip() else []
     sys.stdout.write(json.dumps({"ranked": ranked}) + "\n")
     if os.environ.get("MAKEFUN_OUTPUT_DIR"):
-        os.makedirs(outdir, exist_ok=True)
-        _write_json(os.path.join(outdir, "entry.txt"), ranked)
+        os.makedirs(out_dir, exist_ok=True)
+        _save(os.path.join(out_dir, "entry.txt"), ranked)
     return 0
 
 
